@@ -1,0 +1,52 @@
+name: mirror-artifact
+on:
+  workflow_dispatch:
+    inputs:
+      source_repo:
+        description: '来源仓库 owner/repo'
+        required: true
+      artifact_id:
+        description: 'artifact 数字 ID'
+        required: true
+      tag:
+        description: 'release tag'
+        required: true
+      sha256:
+        description: '期望的 sha256，留空则跳过校验'
+        required: false
+        default: ''
+
+jobs:
+  mirror:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - name: 下载并分卷
+        env:
+          PAT: ${{ secrets.MIRROR_PAT }}
+        run: |
+          set -eo pipefail
+          url=$(curl -sS --retry 3 -o /dev/null -w '%{redirect_url}' \
+            -H "Authorization: Bearer $PAT" \
+            "https://api.github.com/repos/${{ inputs.source_repo }}/actions/artifacts/${{ inputs.artifact_id }}/zip")
+          test -n "$url" || { echo 拿直链失败; exit 1; }
+          curl -sSL --retry 3 "$url" \
+            | tee >(sha256sum | cut -d' ' -f1 > sha.txt) \
+            | split -b 1900M -d -a 2 - artifact.zip.part_
+          ls -lh artifact.zip.part_*
+
+      - name: 校验
+        if: ${{ inputs.sha256 != '' }}
+        run: |
+          got=$(cat sha.txt)
+          [ "$got" = "${{ inputs.sha256 }}" ] || { echo "sha256 不对: $got"; exit 1; }
+          echo 校验通过
+
+      - name: 传到 release
+        env:
+          GH_TOKEN: ${{ secrets.MIRROR_PAT }}
+        run: |
+          gh release create "${{ inputs.tag }}" artifact.zip.part_* sha.txt \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "${{ inputs.tag }}" \
+            --notes "mirror 自 ${{ inputs.source_repo }} artifact ${{ inputs.artifact_id }}"
