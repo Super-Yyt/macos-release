@@ -21,18 +21,36 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 120
     steps:
-      - name: 下载并分卷
+      - name: 下载
         env:
           PAT: ${{ secrets.MIRROR_PAT }}
         run: |
           set -eo pipefail
+          api="https://api.github.com/repos/${{ inputs.source_repo }}/actions/artifacts/${{ inputs.artifact_id }}"
+          total=$(curl -sS --retry 3 -H "Authorization: Bearer $PAT" "$api" | jq -r .size_in_bytes)
+          [ "$total" -gt 0 ] 2>/dev/null || total=0
           url=$(curl -sS --retry 3 -o /dev/null -w '%{redirect_url}' \
             -H "Authorization: Bearer $PAT" \
-            "https://api.github.com/repos/${{ inputs.source_repo }}/actions/artifacts/${{ inputs.artifact_id }}/zip")
+            "$api/zip")
           test -n "$url" || { echo 拿直链失败; exit 1; }
-          curl -sSL --retry 3 "$url" \
-            | tee >(sha256sum | cut -d' ' -f1 > sha.txt) \
-            | split -b 1900M -d -a 2 - artifact.zip.part_
+          ( while :; do
+              s=$(stat -c%s artifact.zip 2>/dev/null || echo 0)
+              awk -v s=$s -v t=$total 'BEGIN{
+                if (t>0) printf "已下 %.1f/%.1f GB (%d%%)\n", s/1073741824, t/1073741824, s*100/t
+                else printf "已下 %.1f GB\n", s/1073741824 }'
+              sleep 15
+            done ) &
+          p=$!
+          curl -sSL --retry 3 "$url" -o artifact.zip
+          kill $p 2>/dev/null || true
+          test "$(stat -c%s artifact.zip)" = "$total" || { echo "大小对不上: total=$total"; exit 1; }
+
+      - name: 分卷并算哈希
+        run: |
+          set -eo pipefail
+          sha256sum artifact.zip | cut -d' ' -f1 > sha.txt
+          split -b 1900M -d -a 2 artifact.zip artifact.zip.part_
+          rm -f artifact.zip
           ls -lh artifact.zip.part_*
 
       - name: 校验
